@@ -50,6 +50,7 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
    private final RandomizedRangeSettings verticalSpeed;
    private final StringValue horizontalSmoothness;
    private final StringValue verticalSmoothness;
+   private final StringValue switchEase;
    private final BooleanValue smoothEarly;
    private final BooleansSetting noRotationFovMode;
    private final StringValue noRotationHorizontalFov;
@@ -83,6 +84,8 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
    private int tickPitchNoise;
    // Remembers the last accepted point to stabilize near-equal fallback samples.
    private Vec3 lastAimPoint;
+   // Starts the acquisition ramp whenever a new target is selected.
+   private long targetAcquiredNanos;
 
    public AimAssist() {
        super("AimAssist", "Ziehlhilfe", new Color(66, 135, 245), Categorys.LEGIT);
@@ -112,6 +115,8 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
       this.verticalSpeed = (new RandomizedRangeSettings(this, " vertical speed", 4.0, 6.0, 0.0, 15.0, 1, this.autoAim)).withoutNotInARow();
       this.horizontalSmoothness = new StringValue(this, "Horizontal smoothness", 5.0, 1.0, 10.0, 0, this.autoAim);
       this.verticalSmoothness = new StringValue(this, "Vertical smoothness", 5.0, 1.0, 10.0, 0, this.autoAim);
+      // Seconds to ramp auto-aim speed from zero to full; zero preserves instant onset.
+      this.switchEase = new StringValue(this, "Switch ease", 0.15, 0.0, 1.0, 2, this.autoAim);
       this.smoothEarly = new BooleanValue(this, "Smooth early", true, this.autoAim);
       this.noRotationFovMode = new BooleansSetting(this, "NoRotationFovMode", "2D", new String[]{"2D", "3D"}, this.autoAim);
       StringValue stringValue3 = new StringValue(this, "No rotation horizontal fov", 5.0, 0.0, 15.0, 0, this.autoAim);
@@ -223,8 +228,18 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
       if (mc.gameSettings.smoothCamera) {
          event.setBypassSmoothCamera(true);
       }
-      if ("Stable".equals(selectedMode)) this.applyStableAimAssist(event, point, box, eye, seconds);
+      if ("Stable".equals(selectedMode)) this.applyStableAimAssist(event, point, box, eye, seconds, this.acquireEaseGain(now));
       else this.applyExperimentalAimAssist(event, point, eye);
+   }
+
+   /** Smoothstep gain from zero to full speed over the acquisition ease duration. */
+   private double acquireEaseGain(long now) {
+      double duration = AimAssistMath.finiteClamp(this.switchEase.getValue(), 0.0, 1.0);
+      if (duration <= 0.0 || this.targetAcquiredNanos == 0L) return 1.0;
+      double t = ((now - this.targetAcquiredNanos) / 1.0E9) / duration;
+      if (t <= 0.0) return 0.0;
+      if (t >= 1.0) return 1.0;
+      return t * t * (3.0 - 2.0 * t);
    }
 
    /** Experimental remains input-only: it changes physical movement, never invents it. */
@@ -257,7 +272,7 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
       return physical;
    }
 
-   private void applyStableAimAssist(EventMouseMove event, Vec3 point, AxisAlignedBB box, Vec3 eye, double seconds) {
+   private void applyStableAimAssist(EventMouseMove event, Vec3 point, AxisAlignedBB box, Vec3 eye, double seconds, double easeGain) {
       double invert = this.invertSign(event);
       double yaw = this.getYaw(), pitch = this.getPitch();
       double desiredYaw = AimAssistMath.yawTo(eye, point, yaw), desiredPitch = AimAssistMath.pitchTo(eye, point, pitch);
@@ -286,21 +301,21 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
          outsidePitch = halfHeight > 0.0 ? Math.abs(AimAssistMath.errorToBox(freeBox, eye, pitch, false)) : Math.abs(pitchError);
       }
       boolean horizontalActive = outsideYaw > 1.0E-7, verticalActive = outsidePitch > 1.0E-7;
-      double yawStep = this.autoStep(yawError, outsideYaw, this.tickHorizontalSpeed, this.horizontalSmoothness.getValue(), seconds);
-      double pitchStep = this.autoStep(pitchError, outsidePitch, this.tickVerticalSpeed, this.verticalSmoothness.getValue(), seconds);
+      double yawStep = this.autoStep(yawError, outsideYaw, this.tickHorizontalSpeed, this.horizontalSmoothness.getValue(), seconds, easeGain);
+      double pitchStep = this.autoStep(pitchError, outsidePitch, this.tickVerticalSpeed, this.verticalSmoothness.getValue(), seconds, easeGain);
       int autoX = this.quantizeAssist(yawStep / AimAssistMath.DEGREES_PER_COUNT, yawError / AimAssistMath.DEGREES_PER_COUNT, 0);
       int autoY = this.quantizeAssist(-pitchStep / AimAssistMath.DEGREES_PER_COUNT * invert, -pitchError / AimAssistMath.DEGREES_PER_COUNT * invert, 1);
       boolean noiseInBand = this.randomizeInNoRotationFovs.getValue();
-      int noiseX = this.quantizeNoise(horizontalActive || noiseInBand ? this.tickYawNoise * 20.0 * seconds : 0.0, 0);
-      int noiseY = this.quantizeNoise(verticalActive || noiseInBand ? this.tickPitchNoise * 20.0 * seconds : 0.0, 1);
+      int noiseX = this.quantizeNoise(horizontalActive || noiseInBand ? this.tickYawNoise * 20.0 * seconds * easeGain : 0.0, 0);
+      int noiseY = this.quantizeNoise(verticalActive || noiseInBand ? this.tickPitchNoise * 20.0 * seconds * easeGain : 0.0, 1);
       event.setDeltaX(addCounts(manualX, autoX, noiseX));
       event.setDeltaY(addCounts(manualY, autoY, noiseY));
    }
 
-   private double autoStep(double error, double outside, double speed, double smoothness, double seconds) {
-      if (outside <= 1.0E-7) return 0.0;
+   private double autoStep(double error, double outside, double speed, double smoothness, double seconds, double gain) {
+      if (outside <= 1.0E-7 || gain <= 0.0) return 0.0;
       double distance = this.smoothEarly.getValue() ? Math.min(Math.abs(error), outside) : Math.abs(error);
-      return AimAssistMath.smoothStep(Math.copySign(distance, error), speed * 20.0,
+      return AimAssistMath.smoothStep(Math.copySign(distance, error), speed * 20.0 * gain,
          AimAssistMath.finiteClamp(smoothness, 1.0, 10.0), seconds);
    }
 
@@ -387,12 +402,16 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
    }
 
    private void setTarget(EntityLivingBase next) {
-      if (this.target != next) this.resetMotionState();
+      if (this.target != next) {
+         this.resetMotionState();
+         if (next != null) this.targetAcquiredNanos = System.nanoTime();
+      }
       this.target = next;
       this.targetSelectionSettings.setCurrentTarget(next);
       if (next == null) {
          this.tickHorizontalSpeed = this.tickVerticalSpeed = 0.0;
          this.tickYawNoise = this.tickPitchNoise = 0;
+         this.targetAcquiredNanos = 0L;
       }
    }
 

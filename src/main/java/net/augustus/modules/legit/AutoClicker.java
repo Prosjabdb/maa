@@ -52,6 +52,7 @@ import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.util.Vec3;
 
 public class AutoClicker extends Module implements ClickModuleContext, LoadWorldListener, ClickListener, MouseMoveListener, TickListener, PacketListener {
+   private static final long DEFERRED_PRESS_MAX_AGE_MS = 300L;
    public final ModeSetting mode;
    private final StringValue cpsLimiter;
    private final BooleanValue cpsLimiterIntave;
@@ -89,6 +90,7 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
    private boolean clickCycleActive;
    private AbstractClickPatternMode activeClickMode;
    private int deferredAttackPresses;
+   private long deferredAttackPressesAt;
    private WorldClient clickContextWorld;
    private EntityPlayerSP clickContextPlayer;
 
@@ -163,6 +165,8 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
       this.lastTickTimeMs = 0L;
       this.enduranceTicks = 0;
       this.enduranceExhausted = false;
+      this.deferredAttackPresses = 0;
+      this.deferredAttackPressesAt = 0L;
    }
 
    public AutoClicker(boolean flag) {
@@ -236,6 +240,8 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
       this.lastTickTimeMs = 0L;
       this.enduranceTicks = 0;
       this.enduranceExhausted = false;
+      this.deferredAttackPresses = 0;
+      this.deferredAttackPressesAt = 0L;
    }
 
    @Override
@@ -258,7 +264,7 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
    public void onDisable() {
       // Retire old-context ownership before returning current-context physical taps.
       this.resetChangedContext();
-      this.returnDeferredAttackPresses();
+      this.returnDeferredAttackPresses(null, false);
       this.resetClickCycle();
       this.currentTarget = null;
       this.lastTarget = null;
@@ -373,6 +379,7 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
          return;
       }
 
+      this.expireStaleDeferredPresses();
       long now = this.clickTimeMillis();
       this.currentTarget = this.resolveCurrentTarget();
       if (this.currentTarget != null) {
@@ -389,30 +396,29 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
       this.wasAttackKeyDown = attackDown;
       AbstractClickPatternMode clickMode = this.getClickMode();
       if (clickMode != this.activeClickMode) {
-         int ownedPresses = this.deferredAttackPresses;
-         this.resetClickCycle();
          // Mode state may reset without invalidating physical taps already owned here.
-         this.deferredAttackPresses = ownedPresses;
+         this.resetClickCycle(true);
          this.activeClickMode = clickMode;
       }
 
       if (!this.canClick() || !this.checkTimingAndEndurance(3.0, this.prediction.getLastIntValue())) {
-         this.returnDeferredAttackPresses();
+         this.returnDeferredAttackPresses(event, true);
          this.recoverEndurance();
-         this.resetClickCycle();
+         this.resetClickCycle(this.deferredAttackPresses > 0);
       } else if (this.shouldBreakBlock()) {
          // The EventClick hold belongs to this input pass only; never mutate the real binding.
-         this.returnDeferredAttackPresses();
-         this.resetClickCycle();
+         this.returnDeferredAttackPresses(event, true);
+         this.resetClickCycle(this.deferredAttackPresses > 0);
          event.setLeftMouseDown(true);
       } else if (mc.thePlayer.isUsingItem()) {
-         this.returnDeferredAttackPresses();
-         this.resetClickCycle();
+         this.returnDeferredAttackPresses(event, true);
+         this.resetClickCycle(this.deferredAttackPresses > 0);
       } else {
          if (this.noLoopHit.getValue() && mc.remainingTicksInFrame != 0) {
             // Minecraft consumes its native queue after every input tick. Keep real taps
             // until the allowed final tick, without advancing a mode's click deadline.
             this.collectQueuedAttackPresses();
+            if (this.isHardAttackVetoed()) this.clearDeferredAttackPresses();
             this.ignoreClickDelay = false;
             this.discardCurrentReplay();
             event.setLeftMouseDown(false);
@@ -427,8 +433,9 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
             }
             this.collectQueuedAttackPresses();
             int physicalPresses = this.deferredAttackPresses;
-            this.deferredAttackPresses = 0;
-            this.applyClicks(event, this.computeClickCount(event, physicalPresses));
+            int clicks = this.computeClickCount(event, physicalPresses);
+            this.consumeDeferredAttackPresses(Math.min(physicalPresses, Math.max(0, clicks)));
+            this.applyClicks(event, clicks);
             event.setDelayBlockBreak(this.longClick.getValue());
             if (!this.longClick.getValue()) {
                event.setLeftMouseDown(false);
@@ -513,15 +520,45 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
       KeyBinding attack = mc.gameSettings.keyBindAttack;
       int queued = Math.max(0, attack.getPressTime());
       if (queued > 0) {
-         this.deferredAttackPresses = (int)Math.min(AutoClickerSchedule.MAX_CLICKS_PER_BURST, (long)this.deferredAttackPresses + (long)queued);
+         this.takeOwnershipOfPresses(queued);
          attack.setPressTime(0);
       }
    }
 
-   private void returnDeferredAttackPresses() {
-      int owned = this.deferredAttackPresses;
+   private void takeOwnershipOfPresses(int presses) {
+      if (presses <= 0) return;
+      this.expireStaleDeferredPresses();
+      if (this.deferredAttackPresses <= 0) this.deferredAttackPressesAt = this.clickTimeMillis();
+      this.deferredAttackPresses = (int)Math.min(AutoClickerSchedule.MAX_CLICKS_PER_BURST,
+         (long)this.deferredAttackPresses + (long)presses);
+   }
+
+   private void consumeDeferredAttackPresses(int consumed) {
+      if (consumed <= 0) return;
+      this.deferredAttackPresses = Math.max(0, this.deferredAttackPresses - consumed);
+      if (this.deferredAttackPresses == 0) this.deferredAttackPressesAt = 0L;
+   }
+
+   private void clearDeferredAttackPresses() {
       this.deferredAttackPresses = 0;
-      if (owned <= 0 || !this.hasPlayableContext()) {
+      this.deferredAttackPressesAt = 0L;
+   }
+
+   private boolean isDeferredPressExpired() {
+      if (this.deferredAttackPresses <= 0) return false;
+      long age = this.clickTimeMillis() - this.deferredAttackPressesAt;
+      return age < 0L || age > DEFERRED_PRESS_MAX_AGE_MS;
+   }
+
+   private void expireStaleDeferredPresses() {
+      if (this.isDeferredPressExpired()) this.clearDeferredAttackPresses();
+   }
+
+   /** Retain taps only through limiter pressure; disable immediately retires ownership. */
+   private void returnDeferredAttackPresses(EventClick event, boolean allowRetain) {
+      int owned = this.deferredAttackPresses;
+      if (owned <= 0 || !this.hasPlayableContext() || this.isDeferredPressExpired() || this.isHardAttackVetoed()) {
+         this.clearDeferredAttackPresses();
          return;
       }
       KeyBinding attack = mc.gameSettings.keyBindAttack;
@@ -529,16 +566,25 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
       int returned = (int)Math.min(Integer.MAX_VALUE, combined);
       // These are native presses being handed back, not a new automation request.
       // Explicit attack vetoes still win; a pass-through gate cannot bypass them.
-      if (!this.isExplicitAttackVetoed(returned)) {
-         attack.setPressTime(returned);
+      boolean limited = this.cpsLimiterIntave.getValue() ? this.clickSpeedMonitor.isExceedsCpsLimit()
+         : this.remainingCpsBudget(event, returned) < returned;
+      if (limited) {
+         if (!allowRetain) this.clearDeferredAttackPresses();
+         return;
       }
+      attack.setPressTime(returned);
+      this.clearDeferredAttackPresses();
    }
 
    private void resetClickCycle() {
+      this.resetClickCycle(false);
+   }
+
+   private void resetClickCycle(boolean keepOwnedPresses) {
       this.ignoreClickDelay = false;
       this.clickCycleActive = false;
       this.firstClickPending = false;
-      this.deferredAttackPresses = 0;
+      if (!keepOwnedPresses) this.clearDeferredAttackPresses();
       if (this.activeClickMode instanceof DeviationClickPatternMode) {
          ((DeviationClickPatternMode)this.activeClickMode).resetBoundedTiming();
       } else if (this.activeClickMode instanceof RecordedClickPatternMode) {
@@ -602,7 +648,13 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
       // These are final safety gates: perfect-hit/critical assistance cannot bypass them.
       modeClickCount = Math.max(0, Math.min(modeClickCount, AutoClickerSchedule.MAX_CLICKS_PER_BURST));
       boolean intaveLimiter = this.cpsLimiterIntave.getValue();
-      if (this.isHardAttackVetoed() || intaveLimiter && this.clickSpeedMonitor.isExceedsCpsLimit()) {
+      if (this.isHardAttackVetoed()) {
+         this.clearDeferredAttackPresses();
+         this.ignoreClickDelay = false;
+         this.discardCurrentReplay();
+         return 0;
+      }
+      if (intaveLimiter && this.clickSpeedMonitor.isExceedsCpsLimit()) {
          this.ignoreClickDelay = false;
          this.discardCurrentReplay();
          return 0;
@@ -734,7 +786,8 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
          event.setCriticalHit(flag);
       }
 
-      mc.gameSettings.keyBindAttack.setPressTime(0);
+      this.collectQueuedAttackPresses();
+      if (this.isHardAttackVetoed()) this.clearDeferredAttackPresses();
       event.addLeftClicks(n);
    }
 
