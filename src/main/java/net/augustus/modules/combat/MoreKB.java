@@ -49,6 +49,8 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
    // Settings remain in their original tick/hit units; only deadlines use monotonic time.
    private static final long TICK_NANOS = 50000000L;
    private static final long DAMAGE_WINDOW_NANOS = 10L * TICK_NANOS;
+   // Reopen an unacknowledged attack outside the target's damage window.
+   private static final long ATTACK_WINDOW_TIMEOUT_NANOS = 12L * TICK_NANOS;
    private static final int MAX_TIMING_TICKS = 200;
    private static final long MAX_UPDATE_GAP_NANOS = 4L * TICK_NANOS;
    private enum Phase { IDLE, WAITING, ACTIVE, DOUBLE_WAITING, COOLDOWN }
@@ -56,6 +58,7 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
    private EntityLivingBase target, attackWindowTarget;
    private int observedTargetHurtTime;
    private boolean attackWindowSpent;
+   private long attackWindowSpentAt;
    private EntityPlayerSP owner, observedPlayer;
    private World ownerWorld, observedWorld;
    private MoreKbModeOption activeMode;
@@ -66,7 +69,7 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
    private int remainingDurationInputs;
    private long inputGeneration, lastResetInputGeneration, lastPrimaryInputGeneration, lastNormalInputGeneration, lastSneakSprintInputGeneration;
    private boolean primaryApplied;
-   private boolean localDamageSeen, doublePlanned, secondReset, secondResetApplied, resettingSprint, hasSneakOverride;
+   private boolean localDamageSeen, doublePlanned, secondReset, secondResetApplied, hasSneakOverride;
    private int previousLocalHurtTime, hitsSinceDoubleReset, hitsSinceLastFail, remainingFailHits;
    private boolean ownedWTap, ownedSTap, ownedSilent, ownedForceStop;
    private MovementInput overriddenInput;
@@ -254,7 +257,6 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
          this.markResetApplied();
          this.hideSneakUntil = now + 3L * TICK_NANOS;
          this.hasSneakOverride = true;
-         this.resettingSprint = true;
       }
    }
 
@@ -292,7 +294,6 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
       } else if (this.activeMode == MoreKbModeOption.FAST) {
          this.ownedForceStop = !this.owner.isForceStopSprint();
       }
-      this.resettingSprint = true;
       this.markResetApplied();
       if (this.secondReset && !this.secondResetApplied) {
          this.hitsSinceDoubleReset = 0;
@@ -316,8 +317,8 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
 
    private boolean takeActiveInput(long now) {
       if (this.remainingDurationInputs <= 0 || this.lastAppliedInputGeneration == this.inputGeneration) return false;
-      // At most200 input applications, with <=200ms between applications. A fixed
-      // nominal50ms deadline must not truncate valid low-FPS input generations.
+      // At most 200 input applications, with <= 200 ms between applications. A fixed
+      // nominal 50 ms deadline must not truncate valid low-FPS input generations.
       this.activeStarted = true;
       this.lastAppliedInputGeneration = this.inputGeneration;
       this.lastAppliedAt = now;
@@ -359,8 +360,9 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
       }
       this.contextObserved = true;
       this.lastContextAt = now;
+      if (this.hasSneakOverride && now - this.hideSneakUntil >= 0L) this.hasSneakOverride = false;
       this.observeLocalDamage(now);
-      this.observeAttackWindow();
+      this.observeAttackWindow(now);
       if (this.isBusy()) {
          if (!this.isLiveTarget(this.target)
             || this.ignoreEatingTargets.getValue() && this.target.isEating()
@@ -380,7 +382,7 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
       this.previousLocalHurtTime = hurt;
    }
 
-   private void observeAttackWindow() {
+   private void observeAttackWindow(long now) {
       if (this.attackWindowTarget == null) return;
       if (!this.isLiveTarget(this.attackWindowTarget)) {
          this.attackWindowTarget = null;
@@ -390,6 +392,10 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
       int hurt = this.attackWindowTarget.hurtTime;
       if (hurt > 1 && hurt > this.observedTargetHurtTime) this.attackWindowSpent = false;
       this.observedTargetHurtTime = hurt;
+      // A rejected hit must not leave this target permanently ineligible.
+      if (this.attackWindowSpent && hurt <= 1 && now - this.attackWindowSpentAt > ATTACK_WINDOW_TIMEOUT_NANOS) {
+         this.attackWindowSpent = false;
+      }
    }
 
    private boolean isBusy() {
@@ -431,6 +437,7 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
       this.attackWindowTarget = attacked;
       this.observedTargetHurtTime = attacked.hurtTime;
       this.attackWindowSpent = true;
+      this.attackWindowSpentAt = now;
       this.hitsSinceDoubleReset = Math.min(MAX_TIMING_TICKS, this.hitsSinceDoubleReset + 1);
       if (this.shouldFailSprintReset()) return;
       this.activeMode = mode;
@@ -512,7 +519,6 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
    private void finishActive(long now) {
       this.releaseResetFlags();
       this.restoreMovement();
-      this.resettingSprint = false;
       if (!this.secondReset && this.doublePlanned && this.primaryApplied) {
          // Keep the configured earliest time, but measure freshness after the real
          // primary completes. The completed-normal-input barrier remains required.
@@ -526,7 +532,6 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
    private void finishSequence(long now) {
       this.releaseResetFlags();
       this.restoreMovement();
-      this.resettingSprint = false;
       this.target = null;
       this.doublePlanned = false;
       this.secondReset = false;
@@ -609,7 +614,6 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
       this.observedPlayer = null;
       this.observedWorld = null;
       this.target = null;
-      this.resettingSprint = false;
       this.doublePlanned = false;
       this.secondReset = false;
       this.localDamageSeen = false;
@@ -625,6 +629,7 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
       this.lastAppliedInputGeneration = -1L;
       this.attackWindowTarget = null;
       this.attackWindowSpent = false;
+      this.attackWindowSpentAt = 0L;
       this.observedTargetHurtTime = 0;
       this.inputGeneration = 0L;
       this.lastResetInputGeneration = -1L;

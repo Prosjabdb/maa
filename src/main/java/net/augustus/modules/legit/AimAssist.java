@@ -81,6 +81,8 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
    private double tickVerticalSpeed;
    private int tickYawNoise;
    private int tickPitchNoise;
+   // Remembers the last accepted point to stabilize near-equal fallback samples.
+   private Vec3 lastAimPoint;
 
    public AimAssist() {
        super("AimAssist", "Ziehlhilfe", new Color(66, 135, 245), Categorys.LEGIT);
@@ -209,12 +211,16 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
       float partialTicks = (float)AimAssistMath.finiteClamp(event.getPartialTicks(), 0.0, 1.0);
       Vec3 eye = mc.thePlayer.getPositionEyes(partialTicks);
       AxisAlignedBB box = this.targetBounds(this.target, partialTicks);
-      Vec3 point = this.resolveAimPoint(box, eye, yaw, pitch);
+      Vec3 point = this.resolveAimPoint(box, eye, yaw, pitch, true);
       if (point == null || !this.isWithinAimFov(eye, point, yaw, pitch, true)) {
          this.setTarget(null);
          return;
       }
       this.lastFrameNanos = now;
+      // Preserve the fixed count-to-angle scale while assisting with cinematic camera.
+      if (mc.gameSettings.smoothCamera) {
+         event.setBypassSmoothCamera(true);
+      }
       if ("Stable".equals(selectedMode)) this.applyStableAimAssist(event, point, box, eye, seconds);
       else this.applyExperimentalAimAssist(event, point, eye);
    }
@@ -236,8 +242,8 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
          return physical;
       }
       if (Math.signum(physical) != Math.signum(desired)) return this.scaleManual(physical, 1.0 / resistance, this.assistDeltaRemainder, axis);
-      // Compare counts with counts. Extra movement must fit before the target, including rounding.
-      long boosted = (long)(physical * faster);
+      // Extra movement must still fit before the target, including rounding.
+      long boosted = Math.round(physical * faster);
       if (Math.abs((double)boosted) <= Math.floor(Math.abs(desired))) {
          this.assistDeltaRemainder[axis] = 0.0;
          return (int)Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, boosted));
@@ -391,6 +397,7 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
    private void resetMotionState() {
       this.lastFrameNanos = 0L;
       this.activeMode = null;
+      this.lastAimPoint = null;
       clear(this.assistDeltaRemainder);
       clear(this.ownDeltaRemainder);
       clear(this.autoDeltaRemainder);
@@ -450,9 +457,18 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
             if (!(obj instanceof EntityLivingBase)) return false;
             EntityLivingBase candidate = (EntityLivingBase)obj;
             if (candidate.entityWorld != mc.theWorld) return false;
+            AxisAlignedBB bounds = this.targetBounds(candidate, 1.0F);
+            if (!AimAssistMath.finiteBox(bounds)) return false;
             Vec3 eye = mc.thePlayer.getPositionEyes(1.0F);
-            Vec3 point = this.resolveAimPoint(this.targetBounds(candidate, 1.0F), eye, yaw, pitch);
-            return point != null && this.isWithinAimFov(eye, point, yaw, pitch, candidate == this.target);
+            boolean retaining = candidate == this.target;
+            // Reject boxes outside either angular band before tracing visibility rays.
+            double hFov = AimAssistMath.finiteClamp(this.horizontalFov.getValue(), 0.0, 180.0);
+            double vFov = AimAssistMath.finiteClamp(this.verticalFov.getValue(), 0.0, 180.0);
+            if (retaining) { hFov += Math.min(3.0, hFov * 0.1); vFov += Math.min(3.0, vFov * 0.1); }
+            if (horizontalFovError(bounds, eye, yaw) > hFov + 1.0E-6
+               || Math.abs(AimAssistMath.errorToBox(bounds, eye, pitch, false)) > vFov + 1.0E-6) return false;
+            Vec3 point = this.resolveAimPoint(bounds, eye, yaw, pitch, false);
+            return point != null && this.isWithinAimFov(eye, point, yaw, pitch, retaining);
          });
       double combatRange = ClientManagers.moduleManager.range.isCombatRangeActive() ? ClientManagers.moduleManager.range.getCurrentRange() : 3.0;
       ToDoubleFunction comparator = this.targetSelectionSettings.createTargetComparatorKey(new Rotation(yaw, pitch), combatRange);
@@ -479,8 +495,24 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
       return box.offset(x, y, z).expand(border, border, border);
    }
 
-   private Vec3 resolveAimPoint(AxisAlignedBB box, Vec3 eye, double yaw, double pitch) {
-      if (!AimAssistMath.finiteBox(box) || !Double.isFinite(eye.xCoord) || !Double.isFinite(eye.yCoord) || !Double.isFinite(eye.zCoord)) return null;
+   private static double horizontalFovError(AxisAlignedBB box, Vec3 eye, double yaw) {
+      double error = Math.abs(AimAssistMath.errorToBox(box, eye, yaw, true));
+      if (error == 0.0) return 0.0;
+      // The opposite edge may be closer across the yaw wrap than the clamped edge.
+      for (int corner = 0; corner < 4; corner++) {
+         double x = (corner < 2 ? box.minX : box.maxX) - eye.xCoord;
+         double z = (corner % 2 == 0 ? box.minZ : box.maxZ) - eye.zCoord;
+         double cornerYaw = Math.toDegrees(Math.atan2(z, x)) - 90.0;
+         error = Math.min(error, Math.abs(AimAssistMath.wrap(cornerYaw - yaw)));
+      }
+      return error;
+   }
+
+   private Vec3 resolveAimPoint(AxisAlignedBB box, Vec3 eye, double yaw, double pitch, boolean continuity) {
+      if (!AimAssistMath.finiteBox(box) || !Double.isFinite(eye.xCoord) || !Double.isFinite(eye.yCoord) || !Double.isFinite(eye.zCoord)) {
+         if (continuity) this.lastAimPoint = null;
+         return null;
+      }
       Vec3 point = AimAssistMath.rayIntersection(box, eye, yaw, pitch);
       double fraction = AimAssistMath.finiteClamp(this.horizontalBoxSize.getValue(), 0.0, 100.0) / 100.0;
       double insetX = (box.maxX - box.minX) * (1.0 - fraction) * 0.5;
@@ -489,8 +521,14 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
       if (point == null) point = AimAssistMath.closestAimPoint(preferred, eye, yaw, pitch);
       boolean walls = this.selectTargetThroughWalls.getValue();
       double rangeSquared = this.aimRange() * this.aimRange();
-      if (this.isPointAllowed(eye, point, rangeSquared, walls)) return point;
-      if (walls) return null;
+      if (this.isPointAllowed(eye, point, rangeSquared, walls)) {
+         if (continuity) this.lastAimPoint = point;
+         return point;
+      }
+      if (walls) {
+         if (continuity) this.lastAimPoint = null;
+         return null;
+      }
       Vec3 best = null;
       double bestScore = Double.POSITIVE_INFINITY;
       // Fifteen deterministic body samples after the preferred ray point; no unchecked fallback.
@@ -507,9 +545,14 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
             double yawError = AimAssistMath.wrap(AimAssistMath.yawTo(eye, sample, yaw) - yaw);
             double pitchError = AimAssistMath.pitchTo(eye, sample, pitch) - pitch;
             double score = yawError * yawError + pitchError * pitchError;
+            // Apply the small switch penalty only to the locked target, never candidate scans.
+            if (continuity && this.lastAimPoint != null && sample.squareDistanceTo(this.lastAimPoint) > 1.0E-4) {
+               score += 0.25;
+            }
             if (score < bestScore) { best = sample; bestScore = score; }
          }
       }
+      if (continuity) this.lastAimPoint = best;
       return best;
    }
 

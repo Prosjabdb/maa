@@ -256,6 +256,9 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
 
    @Override
    public void onDisable() {
+      // Retire old-context ownership before returning current-context physical taps.
+      this.resetChangedContext();
+      this.returnDeferredAttackPresses();
       this.resetClickCycle();
       this.currentTarget = null;
       this.lastTarget = null;
@@ -425,7 +428,7 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
             this.collectQueuedAttackPresses();
             int physicalPresses = this.deferredAttackPresses;
             this.deferredAttackPresses = 0;
-            this.applyClicks(event, this.computeClickCount(physicalPresses));
+            this.applyClicks(event, this.computeClickCount(event, physicalPresses));
             event.setDelayBlockBreak(this.longClick.getValue());
             if (!this.longClick.getValue()) {
                event.setLeftMouseDown(false);
@@ -553,7 +556,7 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
       }
    }
 
-   private int computeClickCount(int physicalPresses) {
+   private int computeClickCount(EventClick event, int physicalPresses) {
       if (this.currentTarget != null && this.currentTarget.hurtTime == 10) {
          this.critConfirmed = false;
       }
@@ -598,27 +601,63 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
 
       // These are final safety gates: perfect-hit/critical assistance cannot bypass them.
       modeClickCount = Math.max(0, Math.min(modeClickCount, AutoClickerSchedule.MAX_CLICKS_PER_BURST));
-      if (this.isExplicitAttackVetoed(modeClickCount)) {
+      boolean intaveLimiter = this.cpsLimiterIntave.getValue();
+      if (this.isHardAttackVetoed() || intaveLimiter && this.clickSpeedMonitor.isExceedsCpsLimit()) {
          this.ignoreClickDelay = false;
          this.discardCurrentReplay();
-         modeClickCount = 0;
+         return 0;
       }
 
-      return modeClickCount;
+      // The Intave monitor replaces the numeric limiter, as in the existing path.
+      if (intaveLimiter) return modeClickCount;
+      // Starting a held press can invoke Minecraft's click action even with no due clicks.
+      int allowedByLimiter = this.remainingCpsBudget(event, Math.max(1, modeClickCount));
+      if (allowedByLimiter <= 0) {
+         this.ignoreClickDelay = false;
+         this.discardCurrentReplay();
+         return 0;
+      }
+      return Math.min(modeClickCount, allowedByLimiter);
    }
 
    private boolean isExplicitAttackVetoed(int requestedClicks) {
-      if ((this.onlyOnTarget.getValue() && (mc.objectMouseOver == null || mc.objectMouseOver.typeOfHit != MovingObjectPosition.MovingObjectType.ENTITY))
-         || this.isTargetingFriend() || ClientManagers.moduleManager.smartClicking.isSuppressingClicks()
-         || ClientManagers.moduleManager.moveHelper.isToggled() && MoveHelperModeOption.HIT_SELECTION.isSelected()
-            && ClientManagers.moduleManager.moveHelper.shouldHitSelect()) {
+      if (this.isHardAttackVetoed()) {
          return true;
       }
       if (this.cpsLimiterIntave.getValue()) {
          return this.clickSpeedMonitor.isExceedsCpsLimit();
       }
-      double clicks = (double)Math.max(0, requestedClicks) + EventClick.recentClicksBuffer.sum();
-      return clicks > this.cpsLimiter.getValue();
+      return this.wouldExceedCpsLimiter(requestedClicks);
+   }
+
+   private boolean isHardAttackVetoed() {
+      return (this.onlyOnTarget.getValue() && (mc.objectMouseOver == null || mc.objectMouseOver.typeOfHit != MovingObjectPosition.MovingObjectType.ENTITY))
+         || this.isTargetingFriend()
+         || ClientManagers.moduleManager.smartClicking.isSuppressingClicks()
+         || ClientManagers.moduleManager.moveHelper.isToggled() && MoveHelperModeOption.HIT_SELECTION.isSelected()
+            && ClientManagers.moduleManager.moveHelper.shouldHitSelect();
+   }
+
+   private boolean wouldExceedCpsLimiter(int requestedClicks) {
+      double limit = this.cpsLimiter.getValue();
+      if (!Double.isFinite(limit)) {
+         return true;
+      }
+      double used = EventClick.recentClicksBuffer.sum();
+      return used + (double)Math.max(0, requestedClicks) > limit + 1.0E-9;
+   }
+
+   private int remainingCpsBudget(EventClick event, int requestedClicks) {
+      double limit = this.cpsLimiter.getValue();
+      if (!Double.isFinite(limit)) {
+         return 0;
+      }
+      double used = EventClick.recentClicksBuffer.sum();
+      if (event != null) {
+         used += (double)Math.max(0, event.getLeftClicks());
+      }
+      int remaining = (int)Math.floor(limit - used + 1.0E-9);
+      return Math.max(0, Math.min(Math.max(0, requestedClicks), remaining));
    }
 
    private void discardCurrentReplay() {
@@ -653,17 +692,18 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
    }
 
    private boolean canCriticalHit() {
-      return mc.objectMouseOver != null
-         && (
-            ClientManagers.moduleManager.criticals.isToggled()
-               || mc.thePlayer.fallDistance > 0.0F
-                  && !mc.thePlayer.onGround
-                  && !mc.thePlayer.isOnLadder()
-                  && !mc.thePlayer.isInWater()
-                  && !mc.thePlayer.isPotionActive(Potion.blindness)
-                  && mc.thePlayer.ridingEntity == null
-                  && mc.objectMouseOver.entityHit instanceof EntityLivingBase
-         );
+      if (mc.objectMouseOver == null
+         || mc.objectMouseOver.typeOfHit != MovingObjectPosition.MovingObjectType.ENTITY
+         || !(mc.objectMouseOver.entityHit instanceof EntityLivingBase)) {
+         return false;
+      }
+      return ClientManagers.moduleManager.criticals.isToggled()
+         || mc.thePlayer.fallDistance > 0.0F
+            && !mc.thePlayer.onGround
+            && !mc.thePlayer.isOnLadder()
+            && !mc.thePlayer.isInWater()
+            && !mc.thePlayer.isPotionActive(Potion.blindness)
+            && mc.thePlayer.ridingEntity == null;
    }
 
    private boolean shouldBreakBlock() {
@@ -699,9 +739,10 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
    }
 
    private boolean canClick() {
-      return this.hasPlayableContext() && this.getClickMode() != null && this.weaponFilterSettings.isHeldItemAllowed()
-         && (!(this.getClickMode() instanceof RecordedClickPatternMode) || ((RecordedClickPatternMode)this.getClickMode()).isBoundedClickingAvailable())
-         && (!(this.getClickMode() instanceof DeviationClickPatternMode) || ((DeviationClickPatternMode)this.getClickMode()).isBoundedClickingAvailable())
+      AbstractClickPatternMode clickMode = this.getClickMode();
+      return this.hasPlayableContext() && clickMode != null && this.weaponFilterSettings.isHeldItemAllowed()
+         && (!(clickMode instanceof RecordedClickPatternMode) || ((RecordedClickPatternMode)clickMode).isBoundedClickingAvailable())
+         && (!(clickMode instanceof DeviationClickPatternMode) || ((DeviationClickPatternMode)clickMode).isBoundedClickingAvailable())
          && (!this.onlyOnClick.getValue() || this.isAttackActivationDown())
          && mc.isNotInGui()
          && mc.getTicksWithoutScreen() >= this.delayClicksAfterClosingGuiScreen.getLastIntValue();
@@ -725,8 +766,9 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
                );
                if (hit != null && hit.entityHit instanceof EntityLivingBase) {
                   EntityLivingBase entityHit = (EntityLivingBase)hit.entityHit;
+                  int horizon = Math.max(2, n);
 
-                  for (int i = 1; i < n; i++) {
+                  for (int i = 1; i < horizon; i++) {
                      Vec3 vec = EntityMovementPredictor.extrapolateLinearHorizontal((EntityLivingBase)hit.entityHit, i);
                      AxisAlignedBB box = RotationUtil.createEntityBoxAt(entityHit, vec);
                      double[] doubles = PlayerUtil.predictPlayerPosition(i - 1, mc.thePlayer);
@@ -780,6 +822,7 @@ public class AutoClicker extends Module implements ClickModuleContext, LoadWorld
       if (!this.shouldReduceCpsForTarget()) {
          return n;
       } else {
+         this.ignoreClickDelay = false;
          if (ClientManagers.moduleManager.debug.devToggleF != null && ClientManagers.moduleManager.debug.devToggleF.getValue() && ClientManagers.moduleManager.debug.isToggled()) {
             String str = "Reduce hits";
             ClientManagers.moduleManager.debug.sendChatMessage2(str);
