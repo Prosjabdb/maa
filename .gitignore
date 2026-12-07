@@ -1,0 +1,12 @@
+.gradle/
+build/
+out/
+target/
+.idea/
+*.iml
+*.class
+*.log
+
+backups/
+__pycache__/
+*.pyc
