@@ -419,8 +419,8 @@ public class MoreKB extends Module implements LoadWorldListener, MoveInputListen
       // One eligible outgoing attack per observed target damage cycle. Repeated CPS
       // attempts against the same unchanged hurt window must not repeatedly stop movement.
       if (attacked.hurtTime > 1 || attacked == this.attackWindowTarget && this.attackWindowSpent) return;
-      // Sprint must be sampled on the outgoing attack, before vanilla's attack slowdown.
-      boolean sprinting = this.onlyWhenNotClicking.getValue() ? mc.thePlayer.isSprinting() : mc.thePlayer.isServerSprintState();
+      // Evaluate outgoing attacks against the sprint state sent to the server.
+      boolean sprinting = mc.thePlayer.isServerSprintState();
       if (this.onlyAtSprinting.getValue() && !sprinting
          || this.ignoreEatingTargets.getValue() && attacked.isEating()
          || this.onlyWhileKBItem.getValue() && EnchantmentHelper.getKnockbackModifier(mc.thePlayer) <= 0

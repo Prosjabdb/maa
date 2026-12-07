@@ -212,10 +212,12 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
       Vec3 eye = mc.thePlayer.getPositionEyes(partialTicks);
       AxisAlignedBB box = this.targetBounds(this.target, partialTicks);
       Vec3 point = this.resolveAimPoint(box, eye, yaw, pitch, true);
-      if (point == null || !this.isWithinAimFov(eye, point, yaw, pitch, true)) {
+      if (point == null) {
          this.setTarget(null);
          return;
       }
+      // Preserve the lock and motion state across a frame outside the retained FOV.
+      if (!this.isWithinAimFov(eye, point, yaw, pitch, true)) return;
       this.lastFrameNanos = now;
       // Preserve the fixed count-to-angle scale while assisting with cinematic camera.
       if (mc.gameSettings.smoothCamera) {
@@ -366,7 +368,7 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
          this.setTarget(null);
          return;
       }
-      this.setTarget(this.findTarget());
+      this.setTarget(this.isTargetTrackable(this.target) ? this.target : this.findTarget());
       if (this.target == null) {
          this.preAimRange.nextValue();
          return;
@@ -432,8 +434,20 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
       return Augustus.getInstance().getYawPitchHelper().realPitch;
    }
 
+   private boolean isTargetTrackable(EntityLivingBase candidate) {
+      if (!this.isTargetValid(candidate)) return false;
+      float yaw = this.getYaw(), pitch = this.getPitch();
+      if (!Float.isFinite(yaw) || !Float.isFinite(pitch)) return false;
+      AxisAlignedBB box = this.targetBounds(candidate, 1.0F);
+      if (box == null) return false;
+      Vec3 eye = mc.thePlayer.getPositionEyes(1.0F);
+      Vec3 point = this.resolveAimPoint(box, eye, yaw, pitch, false);
+      return point != null && this.isWithinAimFov(eye, point, yaw, pitch, true);
+   }
+
    private boolean isTargetValid(EntityLivingBase candidate) {
-      return candidate != null && candidate.entityWorld == mc.theWorld && this.isLoadedTarget(candidate)
+      return candidate != null && candidate.isEntityAlive() && candidate.deathTime == 0
+         && candidate.entityWorld == mc.theWorld && this.isLoadedTarget(candidate)
          && this.targetSelectionSettings.getTargetFilter().matches(candidate) && EntityTypeUtil.isFocusedTarget(candidate)
          && mc.thePlayer.getDistanceToEntityBox(candidate) <= this.aimRange();
    }
@@ -456,7 +470,7 @@ public class AimAssist extends Module implements LoadWorldListener, TickListener
          .maxDistance(this.aimRange()).filterFocus().filter(obj -> {
             if (!(obj instanceof EntityLivingBase)) return false;
             EntityLivingBase candidate = (EntityLivingBase)obj;
-            if (candidate.entityWorld != mc.theWorld) return false;
+            if (!candidate.isEntityAlive() || candidate.deathTime != 0 || candidate.entityWorld != mc.theWorld) return false;
             AxisAlignedBB bounds = this.targetBounds(candidate, 1.0F);
             if (!AimAssistMath.finiteBox(bounds)) return false;
             Vec3 eye = mc.thePlayer.getPositionEyes(1.0F);
